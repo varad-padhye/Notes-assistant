@@ -183,8 +183,8 @@ number of retrieved chunks, answer, and citations (when returned). Enter
 For each question, the application:
 
 1. Creates a query embedding using `all-MiniLM-L6-v2`.
-2. Retrieves up to 8 nearest chunks using pgvector cosine distance.
-3. Re-ranks the results and uses up to 5 excerpts as Gemini context.
+2. Retrieves up to 5 nearest chunks using pgvector cosine distance.
+3. Re-ranks the results and uses up to 3 excerpts as Gemini context.
 4. Requests a JSON response with answer, citations, confidence, and conflict
    information.
 5. Parses the response and displays the result. If re-ranking fails, it uses

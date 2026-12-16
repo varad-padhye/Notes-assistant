@@ -1,4 +1,4 @@
-"""Retrieval-augmented generation pipeline for the Textbook Assistant."""
+"""Retrieval-augmented generation pipeline for the notes Assistant."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Optional
 
 from google import genai
 from google.genai import types
+import psycopg2
 from sentence_transformers import CrossEncoder
 
 from db import embed_query, get_db_connection
@@ -22,6 +23,7 @@ DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 logger = logging.getLogger(__name__)
 
 _reranker_model: CrossEncoder | None = None
+_search_conn = None
 
 
 @dataclass
@@ -62,6 +64,24 @@ def get_reranker_model() -> CrossEncoder:
     return _reranker_model
 
 
+def _get_search_connection():
+    """One connection reused across questions instead of a new one per query."""
+    global _search_conn
+    if _search_conn is None or _search_conn.closed:
+        conn = get_db_connection()
+        conn.commit()  # close the transaction register_vector opened; autocommit can't be switched inside one
+        # Read-only queries: autocommit means a failed query can't leave the shared connection stuck.
+        conn.autocommit = True
+        _search_conn = conn
+    return _search_conn
+
+
+def warm_up() -> None:
+    """Load both models up front so the first question isn't slow."""
+    embed_query("warm up")
+    get_reranker_model().predict([("warm up", "warm up")])
+
+
 def vector_search(embedding: list[float], top_k: int = 8) -> list[PolicyChunk]:
     sql = """
     SELECT
@@ -76,25 +96,30 @@ def vector_search(embedding: list[float], top_k: int = 8) -> list[PolicyChunk]:
     ORDER BY embedding <=> %s::vector
     LIMIT %s;
     """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(sql, (embedding, embedding, top_k))
-            rows = cur.fetchall()
-        return [
-            PolicyChunk(
-                chunk_id=row[0],
-                policy_id=row[1],
-                title=row[2],
-                section=row[3],
-                page=row[4],
-                text=row[5],
-                score=float(row[6]),
-            )
-            for row in rows
-        ]
-    finally:
-        conn.close()
+    for attempt in (1, 2):
+        conn = _get_search_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, (embedding, embedding, top_k))
+                rows = cur.fetchall()
+            break
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            # Hosted Postgres drops idle connections; reconnect once.
+            conn.close()
+            if attempt == 2:
+                raise
+    return [
+        PolicyChunk(
+            chunk_id=row[0],
+            policy_id=row[1],
+            title=row[2],
+            section=row[3],
+            page=row[4],
+            text=row[5],
+            score=float(row[6]),
+        )
+        for row in rows
+    ]
 
 
 def rerank(query: str, chunks: list[PolicyChunk], top_k: int = 5) -> list[PolicyChunk]:
@@ -124,9 +149,9 @@ def build_context_block(chunks: list[PolicyChunk]) -> str:
 
 
 SYSTEM_PROMPT_TEMPLATE = """\
-You are a helpful textbook learning assistant.
+You are a helpful notes learning assistant.
 
-Answer questions using ONLY the retrieved textbook excerpts below. Explain
+Answer questions using ONLY the retrieved notes excerpts below. Explain
 ideas clearly and help the learner understand definitions, methods, and
 examples when the excerpts support them.
 
@@ -136,25 +161,25 @@ RETRIEVED CONTEXT
 
 Rules:
 
-1. Use only the retrieved textbook excerpts. Do not use outside knowledge.
+1. Use only the retrieved notes excerpts. Do not use outside knowledge.
 
-2. Cite every factual statement using the textbook title and page number
-   from the retrieved context, for example: "[Textbook title, p. 5]".
+2. Cite every factual statement using the notes title and page number
+   from the retrieved context, for example: "[Notes title, p. 5]".
 
 3. If the excerpts do not contain enough information to answer, say that the
-   topic is not covered in the retrieved textbook excerpts and set
+   topic is not covered in the retrieved notes excerpts and set
    answer_found = false.
 
 4. If the excerpts contain conflicting explanations, describe the difference
    with citations, set conflict_detected = true, and recommend checking the
-   cited textbook edition or asking an instructor.
+   cited notes edition or asking an instructor.
 
 5. Return the following JSON structure:
 
 {{
   "answer_found": true,
   "conflict_detected": false,
-  "answer": "Statistical learning uses data to estimate a function that can explain or predict outcomes [Textbook title, p. 5].",
+  "answer": "Statistical learning uses data to estimate a function that can explain or predict outcomes [Notes title, p. 5].",
   "citations": [
     {{
       "policy_id": "POL-ISLP-WEBSITE",
@@ -255,8 +280,8 @@ def call_gemini(
 def answer_policy_question(
     query: str,
     client: genai.Client,
-    retrieval_top_k: int = 8,
-    rerank_top_k: int = 5,
+    retrieval_top_k: int = 5,
+    rerank_top_k: int = 3,
 ) -> AssistantResponse:
     t0 = time.monotonic()
 
@@ -355,6 +380,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     client = make_gemini_client()
+    warm_up()
 
     print("Textbook Assistant Ready")
     print("Type 'exit' to quit\n")

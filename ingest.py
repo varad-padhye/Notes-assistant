@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 
 import pdfplumber
-from pgvector.psycopg2 import register_vector
+from psycopg2.extras import execute_values
 
 from db import embed_texts, get_db_connection
 
@@ -138,7 +138,6 @@ def ingest_directory(policies_dir: Path, replace: bool) -> int:
         record["embedding"] = vector
 
     conn = get_db_connection()
-    register_vector(conn)
     try:
         with conn.cursor() as cur:
             if replace:
@@ -148,7 +147,7 @@ def ingest_directory(policies_dir: Path, replace: bool) -> int:
                 INSERT INTO policy_chunks (
                     chunk_id, policy_id, title, section, page, text, embedding
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES %s
                 ON CONFLICT (chunk_id) DO UPDATE SET
                     title = EXCLUDED.title,
                     section = EXCLUDED.section,
@@ -169,7 +168,8 @@ def ingest_directory(policies_dir: Path, replace: bool) -> int:
                 )
                 for r in all_records
             ]
-            cur.executemany(insert_sql, rows)
+            # One multi-row INSERT per 500 rows instead of one round trip per row.
+            execute_values(cur, insert_sql, rows, page_size=500)
         conn.commit()
     finally:
         conn.close()
